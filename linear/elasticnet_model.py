@@ -56,7 +56,7 @@ class ElasticNetModel:
 
     def reset(self):
         # create a new simulation (matrix can lose rank)
-        self.A=torch.randn(self.N,self.M,dtype=torch.float32,requires_grad=False,device=self.device)#+np.sqrt(self.N)*torch.eye(self.N,self.M,dtype=torch.float32,requires_grad=False,device=self.device)
+        self.A=torch.poisson(torch.rand(self.N,self.M,dtype=torch.float32,requires_grad=False,device=self.device)*10)/10
         # use U[0,1] for parameters so that E{x} != 0
         self.x0=torch.rand(self.M,dtype=torch.float32,requires_grad=False,device=self.device)
         self.y0=torch.matmul(self.A,self.x0)

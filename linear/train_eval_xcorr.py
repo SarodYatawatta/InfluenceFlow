@@ -7,7 +7,7 @@ import torch.nn.functional as F
 import torch.autograd.functional
 import torch.optim as optim
 from elasticnet_model import ElasticNetModel
-from dnn_models import BaseDist
+from dnn_models1 import ConditionalFlow
 from training_buffer import TrainingBuffer
 
 ###
@@ -78,7 +78,7 @@ def init_parser():
     parser.add_argument('--load_data', default=load_buffer, type=int, help='load saved data buffer (if 0, data will be generated)')
     parser.add_argument('--load_model', default=load_model, type=int, help='load saved model')
     parser.add_argument('--save_model', default=save_model, type=int, help='save model')
-    parser.add_argument('--regularization', default=admm_rho, type=float, help='regularization factor for correlation constraint')
+    parser.add_argument('--regularization', default=admm_rho, type=float, help='regularization factor for correlation constraint, adjust this according to the total loss, which can change due to the clamping level')
     parser.add_argument('--bound', default=residual_error_bound, type=float, help='lower bound of the constraint')
     parser.add_argument('--cadence', default=dual_update_cadence, type=int, help='cadence to update dual (Lagrange multiplier)')
     parser.add_argument('--DNN_hidden', default=n_hidden, type=int, help='DNN hidden layer dimension')
@@ -118,22 +118,22 @@ def evaluate_model(model,test_buffer):
    dot_prod=0
    model.eval()
    with torch.no_grad():
-      y,eigs,metadata=test_buffer.sample_buffer(n_m_eval,normalize=do_normalize)
-      y=torch.tensor(y).to(mydevice)
-      eigs=torch.clamp(torch.tensor(eigs[:,:log_eig_size]).to(mydevice),min=-10,max=10)
-      metadata=torch.tensor(metadata).to(mydevice)
-      xtilde,log_px,_,_ =model.sample(y,torch.cat((metadata,eigs),dim=1),reparameterize=False)
-      sum_log_px +=torch.sum(log_px,dim=1)
-      # correlation or cosine similarity
-      dot_prod += torch.sum(torch.bmm(y.unsqueeze(1),xtilde.unsqueeze(2)).squeeze())/(torch.mean(torch.linalg.norm(y,dim=1))*torch.mean(torch.linalg.norm(xtilde,dim=1))+EPS)
+         y,eigs,metadata=test_buffer.sample_buffer(n_m_eval,normalize=do_normalize)
+         y=torch.tensor(y).to(mydevice)
+         eigs=torch.clamp(torch.tensor(eigs[:,:log_eig_size]).to(mydevice),min=-10,max=10)
+         metadata=torch.tensor(metadata).to(mydevice)
+         met=torch.cat((metadata,eigs),dim=1)
+         xtilde, log_px=model.log_prob(y,met)
+         sum_log_px +=torch.sum(log_px)
+         # correlation or cosine similarity
+         dot_prod += torch.sum(torch.bmm(y.unsqueeze(1),xtilde.unsqueeze(2)).squeeze())/(torch.mean(torch.linalg.norm(y,dim=1))*torch.mean(torch.linalg.norm(xtilde,dim=1))+EPS)
 
    model.train()
    return torch.sum(sum_log_px).cpu().numpy()/(n_m_eval*n_input),dot_prod/n_m_eval
 
 for epoch in range(1):
    enm=ElasticNetModel(N=N,M=M,seed=random_seed+epoch,SNR=1,device=mydevice)
-   # increasing depth > 4 lose covariance diagonal
-   bd=BaseDist(n_input,n_metadata=enm.metadata_size+log_eig_size,n_hidden=n_hidden,depth=n_depth,epsilon=0.01,dropout=dropout,device=mydevice).to(mydevice)
+   bd=ConditionalFlow(dim=n_input,context_dim=enm.metadata_size+log_eig_size,hidden_dim=n_hidden,num_layers=n_depth,num_blocks=2).to(mydevice)
    if load_model:
        bd.load_checkpoint()
    buffer=TrainingBuffer(n_buffer,n_input,enm.metadata_size)
@@ -198,12 +198,14 @@ for epoch in range(1):
       eigs=torch.clamp(eigs[:,:log_eig_size],min=-10,max=10)
       metadata=torch.tensor(metadata).to(mydevice)
       n_batch=y.shape[0]
-      xtilde, log_px, _, _=bd.sample(y,torch.cat((metadata,eigs),dim=1),reparameterize=True)
+      met=torch.cat((metadata,eigs),dim=1)
+      xtilde, log_px=bd.log_prob(y,met)
 
       if not initial_training:
-         # log likelihood = log_px - log |J|
-         # NB: make sure to adjust clamping values to each problem
-         loss1=torch.sum(torch.clamp(log_px,min=-500*n_input,max=500*n_input))-torch.sum(torch.clamp(log_eig,min=-100*n_input,max=100*n_input))
+         # log likelihood = log_px - log |J|, log_px = log_prob + det_jac of flow
+         # NB: make sure to adjust clamping values to each problem, also adjust
+         # regularization (admm_rho) accordingly
+         loss1=torch.sum(torch.clamp(log_px,min=-1000*n_input,max=1000*n_input))-torch.sum(log_eig)
          # Inequality constraint, y^T x /E{||y|}E{|||x||} > delta (max=1, min=-1)
          # or,  - y^T x/||y||||x|| < -delta 
          # define function g() = max(0,-y^T x//||x||||y|| + delta)^2
@@ -225,8 +227,8 @@ for epoch in range(1):
       optimizer.zero_grad()
       total_loss.backward()
       if not initial_training:
-         # clip gradient - 2 to 5
-         nn.utils.clip_grad_norm_(bd.parameters(),max_norm=5,norm_type=2)
+         # clip gradient - 2 to 5 (instead of clipping loss)
+         nn.utils.clip_grad_norm_(bd.parameters(),max_norm=2,norm_type=2)
       else:
          nn.utils.clip_grad_norm_(bd.parameters(),max_norm=10,norm_type=2)
       optimizer.step()
@@ -235,7 +237,7 @@ for epoch in range(1):
       # update Lagrange multiplier
       if (not initial_training) and ci>0 and (ci%dual_update_cadence==0):
          with torch.no_grad():
-            xtilde, log_px, _, _=bd.sample(y,torch.cat((metadata,eigs),dim=1),reparameterize=False)
+            xtilde,_=bd.log_prob(y,met)
             denom=(torch.mean(torch.linalg.norm(y,dim=1))*torch.mean(torch.linalg.norm(xtilde,dim=1))+EPS)
             gfun = torch.sum(torch.clamp(recon_delta-torch.bmm(y.unsqueeze(1),xtilde.unsqueeze(2)).squeeze()/denom,min=0,max=recon_upper_bound).pow(2))
             gfun /= n_batch
@@ -256,7 +258,8 @@ for epoch in range(1):
       y=torch.tensor(y).to(mydevice)
       eigs=torch.clamp(torch.tensor(eigs[:,:log_eig_size]).to(mydevice),min=-10,max=10)
       metadata=torch.tensor(metadata).to(mydevice)
-      xtilde,_,_,_=bd.sample(y,torch.cat((metadata,eigs),dim=1))
+      met=torch.cat((metadata,eigs),dim=1)
+      xtilde,_=bd.log_prob(y,met)
       y=y.detach().cpu().numpy().squeeze()
       xtilde=xtilde.detach().cpu().numpy().squeeze()
       Ci=Ci+np.outer(xtilde,xtilde)
@@ -274,11 +277,13 @@ for epoch in range(1):
    C=target.detach().cpu().numpy()
    im=axs[0].imshow(C,aspect='auto')#,vmin=0,vmax=C.max())
    axs[0].set_xlabel('Model')
-   axs[1].imshow(Ci,aspect='auto')#,vmin=0,vmax=C.max())
+   plt.colorbar(im,ax=axs[0],shrink=0.6)
+   im=axs[1].imshow(Ci,aspect='auto')#,vmin=0,vmax=C.max())
    axs[1].set_xlabel('P(x)')
-   axs[2].imshow(Cy,aspect='auto')#,vmin=0,vmax=C.max())
+   plt.colorbar(im,ax=axs[1],shrink=0.6)
+   im=axs[2].imshow(Cy,aspect='auto')#,vmin=0,vmax=C.max())
    axs[2].set_xlabel('Residual')
-   plt.colorbar(im,ax=axs[2])
+   plt.colorbar(im,ax=axs[2],shrink=0.6)
    plt.savefig('cov_'+str(epoch)+'.png')
 
    plt.clf()
