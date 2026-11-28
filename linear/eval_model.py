@@ -5,7 +5,7 @@ import torch
 import torch.nn as nn
 from elasticnet_model import ElasticNetModel
 from training_buffer import TrainingBuffer
-from dnn_models import BaseDist
+from dnn_models1 import ConditionalFlow
 # for visualizing model
 from torchview import draw_graph
 # for saving .mat
@@ -60,7 +60,7 @@ Ns=int(np.sqrt(N))
 log_eig_size=n_input # eigenvalues to use
 
 enm=ElasticNetModel(N=N,M=M,seed=random_seed,SNR=1)
-bd=BaseDist(n_input,n_metadata=enm.metadata_size+log_eig_size,n_hidden=n_hidden,depth=n_depth,epsilon=0.01,dropout=dropout)
+bd=ConditionalFlow(dim=n_input,context_dim=enm.metadata_size+log_eig_size,hidden_dim=n_hidden,num_layers=n_depth,num_blocks=2)
 
 bd.load_checkpoint()
 bd.eval()
@@ -128,7 +128,7 @@ for ci in range(n_eval):
    xbatch=0
    with torch.no_grad():
      for ns in range(n_samples):
-        xtilde, log_px, _, _=bd.sample(y,torch.cat((metadata,eigs),dim=1),reparameterize=False)
+        xtilde, log_px =bd.log_prob(y,torch.cat((metadata,eigs),dim=1))
         xbatch+=xtilde.detach().cpu().numpy().squeeze()
    xbatch /= n_samples
    y=y.detach().cpu().numpy().squeeze()

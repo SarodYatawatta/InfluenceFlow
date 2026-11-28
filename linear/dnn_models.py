@@ -1,8 +1,5 @@
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
-import torch.optim as optim
-from torch.distributions import Normal,MultivariateNormal
 
 def bunch_layers(n_layers, n_dim):
     '''
@@ -14,134 +11,239 @@ def bunch_layers(n_layers, n_dim):
         layers.append(nn.SiLU())
     return layers
 
+
 class BaseDist(nn.Module):
-    '''
-    x ~ p_X(x) base distribution 
-    x: Nx1
-    '''
-    def __init__(self,N,n_metadata,n_hidden=32,depth=3,epsilon=1.0,dropout=True,device=None):
-        super(BaseDist,self).__init__()
-        if device is None:
-            device = torch.device(
-                "cuda" if torch.cuda.is_available() else "cpu"
-            )
-        self.N=N
-        # variance = epsilon+sigma
-        self.eps=epsilon
-        self.depth=depth
-        self.dropout=dropout
-        self.dropout_rate=0.1
+    def __init__(self, in_dim, context_dim, hidden_dim):
+        super().__init__()
+        self.fc1 = nn.Linear(context_dim, hidden_dim)
+        self.act1 = nn.SiLU()
+        self.fcmu = nn.Linear(hidden_dim, in_dim)
+        self.fclogsigma= nn.Linear(hidden_dim, in_dim)
         # limit max value of covariance, to stop blowing up
-        self.max_logsigma=1.2
-        self.fc1=nn.Linear(N,n_hidden)
-        self.fc2=nn.Sequential(*bunch_layers(self.depth,n_hidden))
-        if self.dropout:
-            self.dp2=nn.Dropout(p=self.dropout_rate)
-        self._init_layer(self.fc1)
-        self._init_weights(self.fc2)
-        # make sure hidden dim of metadata >= n_metadata for the first block
-        n_meta_hidden=max(n_hidden,n_metadata)
-        self.fcm1=nn.Linear(n_metadata,n_meta_hidden)
-        self.fcm2=nn.Sequential(*bunch_layers(self.depth,n_meta_hidden))
-        if self.dropout:
-            self.dpm2=nn.Dropout(p=self.dropout_rate)
-        self._init_layer(self.fcm1)
-        self._init_weights(self.fcm2)
-        self.fc3=nn.Linear(n_hidden+n_meta_hidden,n_hidden)
-        self.fc4=nn.Sequential(*bunch_layers(self.depth,n_hidden))
-        if self.dropout:
-            self.dp4=nn.Dropout(p=self.dropout_rate)
-        self._init_layer(self.fc3)
-        self._init_weights(self.fc4)
-        self.fcmu=nn.Linear(n_hidden,N)
-        # for diagonal covariance (otherwise full covariance)
-        self.cov_diag=True
-        if self.cov_diag:
-           self.fclogsigma=nn.Linear(n_hidden,N)
-           self.scalar=torch.tensor(self.eps,device=device)
-        else:
-           self.fclogsigma=nn.Linear(n_hidden,N*(N+1)//2)
-           self.scalar=self.eps*torch.eye(self.N,device=device)
-        # initialize last layers to zero ~ getting N(0,1) dist
+        self.max_logsigma=3.0
+
         nn.init.xavier_normal_(self.fcmu.weight)
-        nn.init.constant_(self.fcmu.bias,0.0)
-        nn.init.xavier_normal_(self.fclogsigma.weight)
-        nn.init.constant_(self.fclogsigma.bias,0.0)
+        nn.init.zeros_(self.fcmu.bias)
+        nn.init.zeros_(self.fclogsigma.weight)
+        nn.init.zeros_(self.fclogsigma.bias)
 
-        self.checkpoint_file='basedist.model'
-
-    def _init_layer(self,layer):
-        # init a single linear layer
-        nn.init.kaiming_normal_(layer.weight,mode='fan_in',nonlinearity='relu')
-        if layer.bias is not None:
-            nn.init.constant_(layer.bias,0.0)
-
-    def _init_weights(self,network):
-        # initialize all layers (do not use this for output layer)
-        layers = list(network.children())
-        for i, layer in enumerate(layers):
-            if isinstance(layer, nn.Linear):
-                nn.init.kaiming_normal_(layer.weight, mode='fan_in', nonlinearity='relu')
-                if layer.bias is not None:
-                    nn.init.constant_(layer.bias, 0.0)
-
-    def sample(self,y,metadata, reparameterize=False):
-        mu, logsigma=self.forward(y,metadata)
-        # to keep sigma going to -> 0, learn delta sigma instead of true sigma
-        sigma=logsigma.exp()
-        if self.cov_diag:
-            mvn=Normal(mu,sigma+self.scalar)
-        else:
-            batch_size=y.shape[0]
-            cov=torch.zeros(batch_size,self.N,self.N).to(device)
-            ti=torch.tril_indices(self.N,self.N)
-            cov[:,ti[0],ti[1]]=sigma
-            mvn=MultivariateNormal(loc=mu,scale_tril=cov+self.scalar)
-        if reparameterize:
-            probs=mvn.rsample()
-        else:
-            probs=mvn.sample()
-
-        log_probs=mvn.log_prob(probs)
-
-        return probs, log_probs, mu, logsigma
-
-    def sample_mean(self,y,metadata):
-        mu, _=self.forward(y,metadata)
-
-        return mu
-
-    def forward(self,y,z):
-        # y:data, z:metadata
-        xy=self.fc1(y)
-        x=F.silu(xy)
-        x=self.fc2(x)
-        if self.dropout:
-            x=self.dp2(x)
-        m=F.silu(self.fcm1(z))
-        m=self.fcm2(m)
-        if self.dropout:
-            m=self.dpm2(m)
-        x=F.silu(self.fc3(torch.cat((x,m),1)))
-        # add residual connection
-        x=self.fc4(x+xy)
-        if self.dropout:
-            x=self.dp4(x)
+    def forward(self, ctx):
+        x = self.act1(self.fc1(ctx))
         mu=self.fcmu(x)
         logsigma=self.fclogsigma(x)
         logsigma=torch.clamp(logsigma,min=-20,max=self.max_logsigma)
 
         return mu, logsigma
 
+
+class FiLMResidualBlock(nn.Module):
+    def __init__(self, hidden_dim, context_embed_dim):
+        super().__init__()
+        self.fc1 = nn.Linear(hidden_dim, hidden_dim)
+        self.act = nn.SiLU()
+        self.fc2 = nn.Linear(hidden_dim, hidden_dim)
+
+        # Projects context embedding into scale (gamma) and shift (beta)
+        self.film = nn.Linear(context_embed_dim, hidden_dim * 2)
+
+        # Zero-init final weights so the block starts as an identity mapping
+        nn.init.zeros_(self.fc2.weight)
+        nn.init.zeros_(self.fc2.bias)
+        nn.init.zeros_(self.film.weight)
+        nn.init.zeros_(self.film.bias)
+
+    def forward(self, x, ctx_embed):
+        h = self.act(self.fc1(x))
+
+        # Apply FiLM modulation: (1 + gamma) * h + beta
+        gamma, beta = self.film(ctx_embed).chunk(2, dim=-1)
+        h = (1.0 + gamma) * h + beta
+
+        h = self.fc2(h)
+        return x + h
+
+
+class ConditionalAffineCoupling(nn.Module):
+    def __init__(self, dim, context_embed_dim, hidden_dim=128, num_blocks=2):
+        super().__init__()
+        self.half_dim = dim // 2
+        out_dim = (dim - self.half_dim) * 2
+
+        self.in_proj = nn.Sequential(
+            nn.Linear(self.half_dim + context_embed_dim, hidden_dim),
+            nn.SiLU()
+        )
+        self.blocks = nn.ModuleList([
+            FiLMResidualBlock(hidden_dim, context_embed_dim)
+            for _ in range(num_blocks)
+        ])
+        self.out_proj = nn.Linear(hidden_dim, out_dim)
+
+        # Zero-init output layer so the coupling layer starts as identity
+        nn.init.zeros_(self.out_proj.weight)
+        nn.init.zeros_(self.out_proj.bias)
+
+        # scaling parameter to prevent blowup, keep ~ 2 as exp(2) 
+        self.scale_factor=2.0
+
+    def _get_params(self, x_a, ctx_embed):
+        h = self.in_proj(torch.cat([x_a, ctx_embed], dim=-1))
+        for block in self.blocks:
+            h = block(h, ctx_embed)
+        s, t = self.out_proj(h).chunk(2, dim=-1)
+        s = self.scale_factor*torch.tanh(s/(self.scale_factor))  # Prevents exploding exponentials
+        return s.to(x_a.dtype), t.to(x_a.dtype)
+
+    def forward(self, x, ctx_embed):
+        x_a, x_b = x[:, :self.half_dim], x[:, self.half_dim:]
+        s, t = self._get_params(x_a, ctx_embed)
+
+        y_a = x_a
+        y_b = x_b * torch.exp(s) + t
+        log_det = s.sum(dim=-1)
+
+        return torch.cat([y_a, y_b], dim=-1), log_det
+
+    def inverse(self, y, ctx_embed):
+        y_a, y_b = y[:, :self.half_dim], y[:, self.half_dim:]
+        s, t = self._get_params(y_a, ctx_embed)
+
+        x_a = y_a
+        x_b = (y_b - t) * torch.exp(-s)
+
+        return torch.cat([x_a, x_b], dim=-1)
+
+
+class ConditionalFlow(nn.Module):
+    def __init__(self, dim, context_dim, num_layers=6, hidden_dim=128, num_blocks=2):
+        """
+        dim: input dimension
+        context_dim: context dimension
+        num_layers: depth or number of AffineCoupling blocks
+        hidden_dim: hidden dimension (in all networks, make sure has sufficient 
+        hidden dimension to cover input as well as context, separately
+        num_blocks: number of residual blocks of each AffineCoupling block
+        """
+        super().__init__()
+        self.dim = dim
+
+        # Shared MLP to embed the real-valued context vector
+        # do not use LayerNorm() at end
+        self.context_net = nn.Sequential(
+            nn.Linear(context_dim, hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, hidden_dim),
+        )
+
+        # Conditional base distribution: input is embedded context
+        self.basedist_net=BaseDist(dim, hidden_dim, hidden_dim)
+
+        self.layers = nn.ModuleList([
+            ConditionalAffineCoupling(dim, hidden_dim, hidden_dim, num_blocks)
+            for _ in range(num_layers)
+        ])
+
+        for i in range(num_layers):
+            perm = torch.randperm(dim)
+            self.register_buffer(f"perm_{i}", perm)
+            self.register_buffer(f"inv_perm_{i}", torch.argsort(perm))
+
+        self.eps=1e-6
+        self.checkpoint_file='basedist.model'
+
+    def forward(self, x, context):
+        """
+        Only used for model visualization
+        """
+        ctx_embed = self.context_net(context)
+        z = x
+        total_log_det = 0.0
+
+        for i, layer in enumerate(self.layers):
+            z, log_det = layer(z, ctx_embed)
+            total_log_det = total_log_det + log_det
+            z = z[:, getattr(self, f"perm_{i}")]
+        return z
+
+    def log_prob(self, x, context):
+        ctx_embed = self.context_net(context)
+        z = x
+        total_log_det = 0.0
+
+        for i, layer in enumerate(self.layers):
+            z, log_det = layer(z, ctx_embed)
+            total_log_det = total_log_det + log_det
+            z = z[:, getattr(self, f"perm_{i}")]
+
+        mu,logsigma=self.basedist_net(ctx_embed)
+        base_dist = torch.distributions.Independent(torch.distributions.Normal(mu, logsigma.exp()+self.eps),reinterpreted_batch_ndims=1)
+        log_pz = base_dist.log_prob(z)
+        return z, log_pz + total_log_det
+
+    @torch.no_grad()
+    def sample(self, context, num_samples=1):
+        """
+        If num_samples > 1, draws multiple x samples per context vector.
+        Returns shape: (batch_size, dim) if num_samples == 1,
+                       else (batch_size, num_samples, dim).
+        """
+        batch_size = context.shape[0]
+        if num_samples > 1:
+            context = context.unsqueeze(1).expand(-1, num_samples, -1).reshape(-1, context.shape[-1])
+
+        ctx_embed = self.context_net(context)
+        mu,logsigma=self.basedist_net(ctx_embed)
+        base_dist = torch.distributions.Independent(torch.distributions.Normal(mu, logsigma.exp()+self.eps),reinterpreted_batch_ndims=1)
+        z = base_dist.sample()
+
+        for i in reversed(range(len(self.layers))):
+            z = z[:, getattr(self, f"inv_perm_{i}")]
+            z = self.layers[i].inverse(z, ctx_embed)
+
+        if num_samples > 1:
+            z = z.view(batch_size, num_samples, self.dim)
+        return z
+
     def save_checkpoint(self,filename=None):
+        """Save model to checkpoint file
+        """
         if filename is None:
            torch.save(self.state_dict(), self.checkpoint_file)
         else:
            torch.save(self.state_dict(), filename)
 
     def load_checkpoint(self,filename=None):
+        """Load model from checkpoint file
+        """
         if filename is None:
            self.load_state_dict(torch.load(self.checkpoint_file))
         else:
            self.load_state_dict(torch.load(filename))
 
+
+if 0:
+  # Dimensions
+  x_dim = 6
+  c_dim = 3
+  batch_size = 32
+
+  flow = ConditionalFlow(dim=x_dim, context_dim=c_dim, num_layers=4)
+  optimizer = torch.optim.Adam(flow.parameters(), lr=1e-3)
+
+  # Dummy data
+  x_batch = torch.randn(batch_size, x_dim)
+  c_batch = torch.randn(batch_size, c_dim)
+
+  # Training step (Maximize log-likelihood -> Minimize negative log-likelihood)
+  optimizer.zero_grad()
+  xtilde, log_prob = flow.log_prob(x_batch, c_batch)
+  loss =-log_prob.mean()
+  loss.backward()
+  optimizer.step()
+
+  # Sampling conditioned on new context
+  n_batch=4
+  new_context = torch.randn(n_batch, c_dim)
+  generated_x = flow.sample(new_context)  # Shape: (n_batch, x_dim)
+  print(flow)
+  print(f'parameters {sum(p.numel() for p in flow.parameters()) / 1e6:.1f}M')

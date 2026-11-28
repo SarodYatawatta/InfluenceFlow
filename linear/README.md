@@ -1,9 +1,17 @@
 Generate data and train the model:
 ```
-./train_eval_xcorr.py --model_N 15 --model_M 10 --data_size 40000 --iterations 150000 --evaluations 3000 --load_data 0 --DNN_hidden 256 --DNN_depth 5 --regularization 50 --initial_training 0 --bound 1.1 --seed 99
+./train_eval_xcorr.py --model_N 28 --model_M 20 --data_size 40000 --iterations 40000 --evaluations 3000 --load_data 1 --DNN_hidden 400 --DNN_depth 16 --bound 1 --regularization 50 --initial_training 0 --seed 99 > X.out
 ```
 
 Evaluate the trained model:
 ```
-./eval_model.py --model_N 15 --model_M 10 --DNN_hidden 256 --DNN_depth 5 --seed 99 --evaluations 3000
+./eval_model.py --model_N 28 --model_M 20 --DNN_hidden 400 --DNN_depth 16 --seed 99 --evaluations 10000
 ```
+
+### Results
+![mean_0](mean_0.png)
+The above image shows the recovered weak signal, compared to the residual (averaged).
+![mean](mean.png)
+The above image shows the recovered weak signal, compared to the residual, and the raw data (averaged).
+
+Sat Nov 28 10:33:05 PM CET 2026
