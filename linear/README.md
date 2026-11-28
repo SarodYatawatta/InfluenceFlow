@@ -10,8 +10,11 @@ Evaluate the trained model:
 
 ### Results
 ![mean_0](mean_0.png)
+
 The above image shows the recovered weak signal, compared to the residual (averaged).
+
 ![mean](mean.png)
+
 The above image shows the recovered weak signal, compared to the residual, and the raw data (averaged).
 
 Sat Nov 28 10:33:05 PM CET 2026
