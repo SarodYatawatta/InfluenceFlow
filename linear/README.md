@@ -13,10 +13,11 @@ Evaluate the trained model:
 ### Results
 ![mean_0](mean_0.png)
 
-The above image shows the recovered weak signal, compared to the residual (averaged).
+The above image shows the recovered weak signal, compared to the residual (averaged). Ground truth in blue, recovered in orange.
 
 ![mean](mean.png)
 
-The above image shows the recovered weak signal, compared to the residual, and the raw data (averaged).
+The above image shows the recovered weak signal, compared to the residual, and the raw data (averaged 10000 samples). Ground truth in blue, recovered in orange.
+
 
 Sat Nov 28 10:33:05 PM CET 2026
