@@ -7,7 +7,7 @@ import torch.nn.functional as F
 import torch.autograd.functional
 import torch.optim as optim
 from elasticnet_model import ElasticNetModel
-from dnn_models1 import ConditionalFlow
+from dnn_models import ConditionalFlow
 from training_buffer import TrainingBuffer
 
 ###

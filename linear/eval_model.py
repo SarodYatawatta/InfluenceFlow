@@ -5,7 +5,7 @@ import torch
 import torch.nn as nn
 from elasticnet_model import ElasticNetModel
 from training_buffer import TrainingBuffer
-from dnn_models1 import ConditionalFlow
+from dnn_models import ConditionalFlow
 # for visualizing model
 from torchview import draw_graph
 # for saving .mat
