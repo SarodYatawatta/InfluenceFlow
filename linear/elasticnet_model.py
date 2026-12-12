@@ -32,6 +32,10 @@ class ElasticNetModel:
         C=covariance_generator(self.N)
         self.u_C=C.to(self.device)
         self.u_Cf=torch.linalg.cholesky(self.u_C)
+        # covariance_generator scales only the rows, so C is not symmetric and
+        # cholesky() uses its lower triangle only: the noise is generated with
+        # covariance u_Cf u_Cf^T, store that as u_C
+        self.u_C=self.u_Cf@self.u_Cf.T
         Ns=int(np.sqrt(N))
         if (N==Ns*Ns):
             self.is_sqr=True
@@ -107,11 +111,8 @@ class ElasticNetModel:
         e=torch.ones_like(self.y) # all ones
         ll=torch.autograd.functional.jacobian(df_dx,e)
 
-        mm=torch.zeros_like(ll).to(self.device)
-        # copy ll because it is modified
-        for i in range(self.N):
-            ll2=ll[:,i].clone().detach()
-            mm[:,i]=inv_hessian_mult(self.opt,ll2)
+        H=torch.autograd.functional.hessian(lambda xi: self.lossfunction(self.A,self.y,xi,self.lambda1,self.lambda2), self.x.detach())
+        mm=torch.linalg.solve(H,ll)
 
         # multiply by Jacobian of model, add I
         # y = x - f, so J = I - \cal A
