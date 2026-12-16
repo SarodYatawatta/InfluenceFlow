@@ -114,6 +114,21 @@ class ConditionalAffineCoupling(nn.Module):
         return torch.cat([x_a, x_b], dim=-1)
 
 
+def _swap_halves_perm(dim, generator):
+    """
+    Permutation that moves the transformed half (x_b) to the front
+    and the untouched half (x_a) to the back, each half shuffled randomly.
+    So every dimension is transformed at least every other layer (for odd dim
+    one dimension of x_b stays in x_b), while still mixing dimensions.
+    """
+    half = dim // 2
+    a = torch.arange(0, half)
+    b = torch.arange(half, dim)
+    a = a[torch.randperm(len(a), generator=generator)]
+    b = b[torch.randperm(len(b), generator=generator)]
+    return torch.cat([b, a])
+
+
 class ConditionalFlow(nn.Module):
     def __init__(self, dim, context_dim, num_layers=6, hidden_dim=128, num_blocks=2):
         """
@@ -143,13 +158,24 @@ class ConditionalFlow(nn.Module):
             for _ in range(num_layers)
         ])
 
+        # structured permutations, seeded independently of global RNG
+        perm_seed=0
+        gen = torch.Generator().manual_seed(perm_seed)
         for i in range(num_layers):
-            perm = torch.randperm(dim)
+            perm = _swap_halves_perm(dim,gen)
             self.register_buffer(f"perm_{i}", perm)
             self.register_buffer(f"inv_perm_{i}", torch.argsort(perm))
 
         self.eps=1e-6
         self.checkpoint_file='basedist.model'
+        # undo the overall permutation at the output, so z comes out in the same
+        # order as x (z[:, j] corresponds to x[:, j]); log-determinant is 0
+        cum = torch.arange(dim)
+        for i in range(num_layers):
+            cum = cum[getattr(self, f"perm_{i}")]
+        self.register_buffer("out_order", torch.argsort(cum))
+        self.register_buffer("inv_out_order", cum)
+
 
     def forward(self, x, context):
         """
@@ -163,6 +189,7 @@ class ConditionalFlow(nn.Module):
             z, log_det = layer(z, ctx_embed)
             total_log_det = total_log_det + log_det
             z = z[:, getattr(self, f"perm_{i}")]
+        z = z[:, self.out_order]
         return z
 
     def log_prob(self, x, context):
@@ -174,6 +201,7 @@ class ConditionalFlow(nn.Module):
             z, log_det = layer(z, ctx_embed)
             total_log_det = total_log_det + log_det
             z = z[:, getattr(self, f"perm_{i}")]
+        z = z[:, self.out_order]
 
         mu,logsigma=self.basedist_net(ctx_embed)
         base_dist = torch.distributions.Independent(torch.distributions.Normal(mu, logsigma.exp()+self.eps),reinterpreted_batch_ndims=1)
@@ -195,6 +223,7 @@ class ConditionalFlow(nn.Module):
         mu,logsigma=self.basedist_net(ctx_embed)
         base_dist = torch.distributions.Independent(torch.distributions.Normal(mu, logsigma.exp()+self.eps),reinterpreted_batch_ndims=1)
         z = base_dist.sample()
+        z = z[:, self.inv_out_order]
 
         for i in reversed(range(len(self.layers))):
             z = z[:, getattr(self, f"inv_perm_{i}")]
