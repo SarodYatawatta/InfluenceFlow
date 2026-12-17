@@ -23,8 +23,17 @@ def soft_clamp(x, lo, hi):
     return x
 
 class BaseDist(nn.Module):
-    def __init__(self, in_dim, context_dim, hidden_dim):
+    def __init__(self, in_dim, context_dim, hidden_dim, cov_xdim=0):
+        """
+        in_dim: input/output dimension of flow
+        context_dim: context dimension
+        hidden_dim: hidden layer dimension
+        cov_xdim: extra dimension of lowrank covariance model, if 0
+        covariance is diagonal, if > 1, covariance = sigma^2 I + V V^T
+        where V: in_dim x cov_xdim tall matrix
+        """
         super().__init__()
+        assert(cov_xdim <= in_dim and cov_xdim >= 0)
         self.fc1 = nn.Linear(context_dim, hidden_dim)
         self.act1 = nn.SiLU()
         self.fcmu = nn.Linear(hidden_dim, in_dim)
@@ -38,13 +47,30 @@ class BaseDist(nn.Module):
         nn.init.zeros_(self.fclogsigma.weight)
         nn.init.zeros_(self.fclogsigma.bias)
 
+        # setup extra covariance model if necessary
+        self.cov_lrank=0
+        self.in_dim=in_dim
+        if cov_xdim > 0:
+            self.cov_lrank=cov_xdim
+            self.fcV = nn.Linear(hidden_dim, in_dim*self.cov_lrank)
+            nn.init.zeros_(self.fcV.weight)
+            # avoid being stuck at V=0 stationary point
+            nn.init.normal_(self.fcV.bias,std=1e-2)
+
     def forward(self, ctx):
         x = self.act1(self.fc1(ctx))
         mu=self.fcmu(x)
         logsigma=self.fclogsigma(x)
         logsigma=soft_clamp(logsigma,self.min_logsigma,self.max_logsigma)
 
-        return mu, logsigma
+ 
+        if self.cov_lrank > 0:
+            V= self.fcV(x).view(-1, self.in_dim, self.cov_lrank)
+            base_dist=torch.distributions.LowRankMultivariateNormal(mu, cov_factor=V, cov_diag=torch.exp(2*logsigma), validate_args=False)
+        else: 
+            base_dist = torch.distributions.Independent(torch.distributions.Normal(mu, torch.exp(logsigma)),reinterpreted_batch_ndims=1)
+
+        return base_dist
 
 
 class FiLMResidualBlock(nn.Module):
@@ -141,7 +167,7 @@ def _swap_halves_perm(dim, generator):
 
 
 class ConditionalFlow(nn.Module):
-    def __init__(self, dim, context_dim, num_layers=6, hidden_dim=128, num_blocks=2):
+    def __init__(self, dim, context_dim, num_layers=6, hidden_dim=128, num_blocks=2, cov_xdim=0):
         """
         dim: input dimension
         context_dim: context dimension
@@ -149,6 +175,7 @@ class ConditionalFlow(nn.Module):
         hidden_dim: hidden dimension (in all networks, make sure has sufficient 
         hidden dimension to cover input as well as context, separately
         num_blocks: number of residual blocks of each AffineCoupling block
+        cov_xdim: extra dimension of lowrank covariance model
         """
         super().__init__()
         self.dim = dim
@@ -162,7 +189,7 @@ class ConditionalFlow(nn.Module):
         )
 
         # Conditional base distribution: input is embedded context
-        self.basedist_net=BaseDist(dim, hidden_dim, hidden_dim)
+        self.basedist_net=BaseDist(dim, hidden_dim, hidden_dim, cov_xdim=cov_xdim)
 
         self.layers = nn.ModuleList([
             ConditionalAffineCoupling(dim, hidden_dim, hidden_dim, num_blocks)
@@ -214,8 +241,9 @@ class ConditionalFlow(nn.Module):
             z = z[:, getattr(self, f"perm_{i}")]
         z = z[:, self.out_order]
 
-        mu,logsigma=self.basedist_net(ctx_embed)
-        base_dist = torch.distributions.Independent(torch.distributions.Normal(mu, logsigma.exp()+self.eps),reinterpreted_batch_ndims=1)
+        #mu,logsigma=self.basedist_net(ctx_embed)
+        #base_dist = torch.distributions.Independent(torch.distributions.Normal(mu, logsigma.exp()+self.eps),reinterpreted_batch_ndims=1)
+        base_dist = self.basedist_net(ctx_embed)
         log_pz = base_dist.log_prob(z)
         return z, log_pz + total_log_det
 
@@ -231,8 +259,9 @@ class ConditionalFlow(nn.Module):
             context = context.unsqueeze(1).expand(-1, num_samples, -1).reshape(-1, context.shape[-1])
 
         ctx_embed = self.context_net(context)
-        mu,logsigma=self.basedist_net(ctx_embed)
-        base_dist = torch.distributions.Independent(torch.distributions.Normal(mu, logsigma.exp()+self.eps),reinterpreted_batch_ndims=1)
+        #mu,logsigma=self.basedist_net(ctx_embed)
+        #base_dist = torch.distributions.Independent(torch.distributions.Normal(mu, logsigma.exp()+self.eps),reinterpreted_batch_ndims=1)
+        base_dist = self.basedist_net(ctx_embed)
         z = base_dist.sample()
         z = z[:, self.inv_out_order]
 
@@ -267,7 +296,7 @@ if 0:
   c_dim = 3
   batch_size = 32
 
-  flow = ConditionalFlow(dim=x_dim, context_dim=c_dim, num_layers=4)
+  flow = ConditionalFlow(dim=x_dim, context_dim=c_dim, num_layers=4, cov_xdim=1)
   optimizer = torch.optim.Adam(flow.parameters(), lr=1e-3)
 
   # Dummy data
