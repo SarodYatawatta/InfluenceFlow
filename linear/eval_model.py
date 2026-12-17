@@ -60,7 +60,7 @@ Ns=int(np.sqrt(N))
 log_eig_size=n_input # eigenvalues to use
 
 enm=ElasticNetModel(N=N,M=M,seed=random_seed,SNR=1)
-bd=ConditionalFlow(dim=n_input,context_dim=enm.metadata_size+log_eig_size,hidden_dim=n_hidden,num_layers=n_depth,num_blocks=2)
+bd=ConditionalFlow(dim=n_input,context_dim=enm.metadata_size+log_eig_size,hidden_dim=n_hidden,num_layers=n_depth,num_blocks=2,cov_xdim=4)
 
 bd.load_checkpoint()
 bd.eval()
