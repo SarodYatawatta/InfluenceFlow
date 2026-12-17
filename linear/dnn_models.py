@@ -1,5 +1,6 @@
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 def bunch_layers(n_layers, n_dim):
     '''
@@ -11,6 +12,15 @@ def bunch_layers(n_layers, n_dim):
         layers.append(nn.SiLU())
     return layers
 
+def soft_clamp(x, lo, hi):
+    """
+    Smooth clamp of x into (lo, hi), unlike torch.clamp the gradient never
+    becomes exactly zero, so values that reach a bound can still come back.
+    Close to identity for lo << x << hi.
+    """
+    x = hi - F.softplus(hi - x)
+    x = lo + F.softplus(x - lo)
+    return x
 
 class BaseDist(nn.Module):
     def __init__(self, in_dim, context_dim, hidden_dim):
@@ -20,6 +30,7 @@ class BaseDist(nn.Module):
         self.fcmu = nn.Linear(hidden_dim, in_dim)
         self.fclogsigma= nn.Linear(hidden_dim, in_dim)
         # limit max value of covariance, to stop blowing up
+        self.min_logsigma=-20.0
         self.max_logsigma=3.0
 
         nn.init.xavier_normal_(self.fcmu.weight)
@@ -31,7 +42,7 @@ class BaseDist(nn.Module):
         x = self.act1(self.fc1(ctx))
         mu=self.fcmu(x)
         logsigma=self.fclogsigma(x)
-        logsigma=torch.clamp(logsigma,min=-20,max=self.max_logsigma)
+        logsigma=soft_clamp(logsigma,self.min_logsigma,self.max_logsigma)
 
         return mu, logsigma
 
